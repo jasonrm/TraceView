@@ -78,10 +78,14 @@ struct NSLogTableView: NSViewRepresentable {
         // Only the message column resizes when the window does; user-set
         // widths on the other columns stick.
         tableView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
-        tableView.allowsMultipleSelection = false
+        // Drag across rows to select a range so users can copy multiple log
+        // lines (⌘C). The "focused" row driving the drawer / bottom pane is
+        // still pinned to where mouseDown landed — see LogNSTableView.mouseDown.
+        tableView.allowsMultipleSelection = true
         tableView.target = context.coordinator
         tableView.action = #selector(Coordinator.rowClicked(_:))
         tableView.doubleAction = nil
+        tableView.logCoordinator = context.coordinator
 
         // Right-click context menu — items are rebuilt by the coordinator
         // (NSMenuDelegate) before each appearance so "Open in Source Log"
@@ -656,12 +660,45 @@ struct NSLogTableView: NSViewRepresentable {
 
         func tableViewSelectionDidChange(_ notification: Notification) {
             guard let tableView else { return }
+            // Drag-to-select extends `selectedRowIndexes` while the mouse
+            // moves, but the focused log line (driving the drawer / bottom
+            // pane) should stay pinned to the row where mouseDown landed.
+            // LogNSTableView.mouseDown commits that row to the binding once
+            // the click+drag completes; skip the per-change updates here so
+            // we don't briefly point the detail view at the wrong row.
+            if let logTable = tableView as? LogNSTableView, logTable.isProcessingMouseDown {
+                return
+            }
             let row = tableView.selectedRow
             if row >= 0 && row < entries.count {
                 selectedEntryBinding?.wrappedValue = entries[row]
             } else {
                 selectedEntryBinding?.wrappedValue = nil
             }
+        }
+
+        /// Called from LogNSTableView.mouseDown after the system has processed
+        /// the entire click+drag. Pins the focused log line to wherever mouseDown
+        /// landed regardless of where mouseUp ended up.
+        func commitMouseDownSelection(row: Int) {
+            guard row >= 0, row < entries.count else { return }
+            selectedEntryBinding?.wrappedValue = entries[row]
+        }
+
+        /// Copies selected rows (in row order) to the pasteboard as newline-
+        /// joined raw lines. Wired through LogNSTableView.copy(_:) which sits
+        /// in the responder chain, so ⌘C and Edit → Copy both reach here.
+        func copySelectedRows() {
+            guard let tableView else { return }
+            let indices = tableView.selectedRowIndexes
+            guard !indices.isEmpty else { return }
+            let lines = indices.compactMap { idx -> String? in
+                guard idx >= 0, idx < entries.count else { return nil }
+                return entries[idx].rawLine
+            }
+            guard !lines.isEmpty else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
         }
 
         // Fires on every click — including re-click of the already-selected
@@ -752,6 +789,10 @@ struct NSLogTableView: NSViewRepresentable {
             let row = tableView.clickedRow
             guard row >= 0, row < entries.count else { return }
 
+            // Drag-select of a row range is for copying — don't also toggle a
+            // drawer on the anchor row.
+            if tableView.numberOfSelectedRows > 1 { return }
+
             // Ignore clicks that land inside the expanded drawer (below the
             // cell-row band). Without this, click-drag to select text inside
             // the drawer fires this action on mouseUp and collapses the row.
@@ -791,6 +832,14 @@ struct NSLogTableView: NSViewRepresentable {
 // click falls in a row's drawer region (below the cell band), defer to
 // the detail view's own hit-test result so SwiftUI handles the event.
 final class LogNSTableView: NSTableView {
+    weak var logCoordinator: NSLogTableView.Coordinator?
+
+    /// True while `super.mouseDown(with:)` is running its modal mouse-track
+    /// loop. The coordinator's selectionDidChange handler uses this to skip
+    /// updating the focused-row binding mid-drag — the binding is committed
+    /// to the mouseDown row once super returns.
+    private(set) var isProcessingMouseDown: Bool = false
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         let pointInSelf = convert(point, from: superview)
         let row = row(at: pointInSelf)
@@ -807,6 +856,36 @@ final class LogNSTableView: NSTableView {
             }
         }
         return super.hitTest(point)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pointInSelf = convert(event.locationInWindow, from: nil)
+        let downRow = row(at: pointInSelf)
+
+        isProcessingMouseDown = true
+        super.mouseDown(with: event)
+        isProcessingMouseDown = false
+
+        // After the drag-select completes, pin the focused log line to the
+        // row where mouseDown landed. `selectedRowIndexes` may now span a
+        // range for copy purposes, but the drawer / bottom-pane detail view
+        // tracks just the user's actual click target.
+        if downRow >= 0 {
+            logCoordinator?.commitMouseDownSelection(row: downRow)
+        }
+    }
+
+    // ⌘C / Edit → Copy. NSTableView itself has no copy: implementation, so
+    // this responder method is what the menu and keystroke route through.
+    @objc func copy(_ sender: Any?) {
+        logCoordinator?.copySelectedRows()
+    }
+
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(copy(_:)) {
+            return numberOfSelectedRows > 0
+        }
+        return super.validateUserInterfaceItem(item)
     }
 }
 
@@ -861,11 +940,30 @@ class LogTableRowView: NSTableRowView {
         // Pin cells to the top `baseRowHeight` band. Without this, a tall
         // expanded row would stretch the cells themselves. Detail view
         // positioning is handled via AutoLayout (attachDetailView).
-        for sub in subviews where sub is NSTableCellView {
-            var f = sub.frame
-            f.origin.y = 0
-            f.size.height = baseRowHeight
-            sub.frame = f
+        //
+        // NSTextField cells (what `tableView(_:viewFor:row:)` returns) get
+        // sized down to their intrinsic line height and centered within the
+        // band — NSTextFieldCell anchors single-line text near the top of
+        // its frame, so a full-height field leaves the glyphs visibly off-
+        // center against the row's row = fontSize × 2 breathing room.
+        for sub in subviews {
+            if sub is NSTableCellView {
+                var f = sub.frame
+                f.origin.y = 0
+                f.size.height = baseRowHeight
+                sub.frame = f
+            } else if let textField = sub as? NSTextField {
+                var f = textField.frame
+                let intrinsic = textField.intrinsicContentSize.height
+                if intrinsic > 0 && intrinsic < baseRowHeight {
+                    f.origin.y = floor((baseRowHeight - intrinsic) / 2)
+                    f.size.height = intrinsic
+                } else {
+                    f.origin.y = 0
+                    f.size.height = baseRowHeight
+                }
+                textField.frame = f
+            }
         }
     }
 
