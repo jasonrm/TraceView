@@ -62,7 +62,7 @@ struct NSLogTableView: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
 
-        let tableView = NSTableView()
+        let tableView = LogNSTableView()
         tableView.style = .plain
         tableView.rowHeight = Self.rowHeight(for: fontSize)
         tableView.intercellSpacing = NSSize(width: 0, height: 0)
@@ -780,6 +780,33 @@ struct NSLogTableView: NSViewRepresentable {
             default: return theme.primaryText
             }
         }
+    }
+}
+
+// MARK: - Custom Table View (drawer-aware hit testing)
+
+// NSTableView's default hit testing claims clicks anywhere inside a row's
+// bounds, which prevents the SwiftUI text inside the inline drawer from
+// receiving mouse events for textSelection or its pill buttons. When a
+// click falls in a row's drawer region (below the cell band), defer to
+// the detail view's own hit-test result so SwiftUI handles the event.
+final class LogNSTableView: NSTableView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let pointInSelf = convert(point, from: superview)
+        let row = row(at: pointInSelf)
+        if row >= 0,
+           let rowView = rowView(atRow: row, makeIfNecessary: false) as? LogTableRowView,
+           let detailView = rowView.detailView {
+            let rowRect = rect(ofRow: row)
+            let yWithinRow = pointInSelf.y - rowRect.origin.y
+            if yWithinRow > rowView.baseRowHeight {
+                let pointInRowView = rowView.convert(pointInSelf, from: self)
+                if let hit = detailView.hitTest(pointInRowView) {
+                    return hit
+                }
+            }
+        }
+        return super.hitTest(point)
     }
 }
 
