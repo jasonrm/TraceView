@@ -751,6 +751,19 @@ struct NSLogTableView: NSViewRepresentable {
             guard inlineExpansionEnabled, let tableView else { return }
             let row = tableView.clickedRow
             guard row >= 0, row < entries.count else { return }
+
+            // Ignore clicks that land inside the expanded drawer (below the
+            // cell-row band). Without this, click-drag to select text inside
+            // the drawer fires this action on mouseUp and collapses the row.
+            if let event = NSApp.currentEvent {
+                let pointInTable = tableView.convert(event.locationInWindow, from: nil)
+                let rowRect = tableView.rect(ofRow: row)
+                let baseHeight = NSLogTableView.rowHeight(for: fontSize)
+                if pointInTable.y - rowRect.origin.y > baseHeight {
+                    return
+                }
+            }
+
             let entry = entries[row]
             if currentExpandedID == entry.id {
                 expandedEntryIDBinding?.wrappedValue = nil
