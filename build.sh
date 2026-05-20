@@ -29,14 +29,46 @@ APP_BUNDLE="${OUT_DIR}/${APP_NAME}.app"
 ICON_SRC="Resources/AppIcon.icns"
 ICONSET_SRC="Resources/AppIcon.iconset"
 
-# Developer ID cert used for distribution (public releases). Run
+# Developer ID cert used for distribution (public releases). Override with
+# the TRACEVIEW_DEVELOPER_ID env var, or leave unset to auto-detect the
+# single "Developer ID Application" identity in the keychain. Run
 # `security find-identity -v -p codesigning` to see what's installed.
-DEVELOPER_ID="Developer ID Application: Nathaniel Graham (Q6LRJQSA42)"
+DEVELOPER_ID="${TRACEVIEW_DEVELOPER_ID:-}"
 # Keychain profile storing Apple ID + app-specific password + team ID for
 # notarytool. Set up once with:
-#   xcrun notarytool store-credentials traceview-notary \
-#     --apple-id <email> --team-id Q6LRJQSA42 --password <app-specific>
-NOTARY_PROFILE="traceview-notary"
+#   xcrun notarytool store-credentials <profile-name> \
+#     --apple-id <email> --team-id <TEAMID> --password <app-specific>
+NOTARY_PROFILE="${TRACEVIEW_NOTARY_PROFILE:-traceview-notary}"
+
+resolve_developer_id() {
+  # Honor an explicit override, otherwise pick the lone Developer ID
+  # Application identity from the keychain. Bail with a helpful message
+  # if there are zero or multiple matches.
+  if [[ -n "$DEVELOPER_ID" ]]; then
+    return 0
+  fi
+  local matches
+  matches="$(security find-identity -v -p codesigning \
+    | grep -o '"Developer ID Application: [^"]*"' \
+    | sed 's/^"//; s/"$//' \
+    | sort -u)"
+  local count
+  count="$(printf '%s\n' "$matches" | grep -c . || true)"
+  if [[ "$count" -eq 0 ]]; then
+    echo "✗ No 'Developer ID Application' identity found in keychain." >&2
+    echo "  Install one from Apple Developer → Certificates, or set" >&2
+    echo "  TRACEVIEW_DEVELOPER_ID=\"Developer ID Application: Name (TEAMID)\"" >&2
+    exit 1
+  fi
+  if [[ "$count" -gt 1 ]]; then
+    echo "✗ Multiple Developer ID Application identities found:" >&2
+    printf '    %s\n' $matches >&2
+    echo "  Set TRACEVIEW_DEVELOPER_ID to pick one." >&2
+    exit 1
+  fi
+  DEVELOPER_ID="$matches"
+  echo "→ Using Developer ID: $DEVELOPER_ID"
+}
 
 make_info_plist() {
   cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
@@ -139,7 +171,8 @@ build_and_notarize() {
   local dmg_staging="${OUT_DIR}/dmg-stage"
   local dmg_path="${dist_dir}/${APP_NAME}-${version}.dmg"
 
-  # 1. Check Developer ID cert is installed
+  # 1. Resolve + verify Developer ID cert is installed
+  resolve_developer_id
   if ! security find-identity -v -p codesigning | grep -q "${DEVELOPER_ID}"; then
     echo "✗ Developer ID cert not found in keychain:"
     echo "    ${DEVELOPER_ID}"
